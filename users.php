@@ -207,9 +207,12 @@ while ($row = $res->fetch_assoc()) { $users[] = $row; }
         <nav>
             <a href="create_agent.php">➕ Create Agent</a>
             <a href="agents.php">👥 Agent List</a>
+            <a href="create_task.php">🧩 Create Task</a>
+            <a href="process.php">🗂 Task</a>
             <a href="departments.php">🏢 Department</a>
-            <a href="playground.php">🧪 Playground</a>
-            <a href="tasks.php">📋 Task Logs</a>
+            <a href="activity.php">📈 Activity</a>
+            <a href="schedule.php">⏰ Scheduled</a>
+            <a href="history.php">🗂️ History</a>
             <a href="users.php" class="active">🔑 Users</a>
             <a href="golden_rules.php">⭐ Golden Rules</a>
         </nav>
@@ -345,5 +348,6 @@ while ($row = $res->fetch_assoc()) { $users[] = $row; }
     });
 </script>
 <?php include __DIR__ . '/chat_widget.php'; ?>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>

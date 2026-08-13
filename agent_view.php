@@ -2,6 +2,7 @@
 // agent_view.php — agent details, knowledge, chatbot-style training, reporting manager.
 require __DIR__ . '/auth.php';
 require __DIR__ . '/db.php';
+require_once __DIR__ . '/connectors.php';
 
 $isAdmin = (($_SESSION['role'] ?? 0) === 1);
 $myEmail = $_SESSION['email'] ?? 'unknown';
@@ -53,6 +54,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($action === 'save_details') {
         $knowledge = trim($_POST['knowledge'] ?? '');
+        $knowledgeDump = trim($_POST['knowledge_dump'] ?? '');
         $mgr = ($_POST['reporting_manager_id'] ?? '') === '' ? null : (int) $_POST['reporting_manager_id'];
         // Prevent an agent reporting to itself.
         if ($mgr === $id) { $mgr = null; }
@@ -70,11 +72,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         $permsJson = json_encode(array_values($allowed));
-        // KRAs — list of key result areas (drop empty rows).
-        $kras = array_values(array_filter(array_map('trim', $_POST['kra'] ?? []), function ($k) {
-            return $k !== '';
-        }));
-        $kraJson = json_encode($kras, JSON_UNESCAPED_UNICODE);
         // Per-agent rules (drop empty rows).
         $agentRules = array_values(array_filter(array_map('trim', $_POST['rules'] ?? []), function ($x) {
             return $x !== '';
@@ -105,11 +102,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $messageType = 'error';
         } else {
             if ($isAdmin) {
-                $stmt = $mysqli->prepare('UPDATE agents SET name = ?, department_id = ?, position = ?, knowledge = ?, reporting_manager_id = ?, table_permissions = ?, kra = ?, rules = ? WHERE id = ?');
-                $stmt->bind_param('sississsi', $newName, $newDept, $newPos, $knowledge, $mgr, $permsJson, $kraJson, $rulesJson, $id);
+                $stmt = $mysqli->prepare('UPDATE agents SET name = ?, department_id = ?, position = ?, knowledge = ?, knowledge_dump = ?, reporting_manager_id = ?, table_permissions = ?, rules = ? WHERE id = ?');
+                $stmt->bind_param('sisssissi', $newName, $newDept, $newPos, $knowledge, $knowledgeDump, $mgr, $permsJson, $rulesJson, $id);
             } else {
-                $stmt = $mysqli->prepare('UPDATE agents SET knowledge = ?, reporting_manager_id = ?, table_permissions = ?, kra = ?, rules = ? WHERE id = ?');
-                $stmt->bind_param('sisssi', $knowledge, $mgr, $permsJson, $kraJson, $rulesJson, $id);
+                $stmt = $mysqli->prepare('UPDATE agents SET knowledge = ?, knowledge_dump = ?, reporting_manager_id = ?, table_permissions = ?, rules = ? WHERE id = ?');
+                $stmt->bind_param('ssissi', $knowledge, $knowledgeDump, $mgr, $permsJson, $rulesJson, $id);
             }
             $stmt->execute();
             $stmt->close();
@@ -120,7 +117,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Timeline entry — save WHAT was trained, with WHO + WHEN.
         $detailParts = [];
         if ($knowledge !== '') { $detailParts[] = "Knowledge:\n" . $knowledge; }
-        $detailParts[] = count($kras) . ' KRA(s), ' . count($agentRules) . ' rule(s), ' . count($allowed) . ' table permission(s)';
+        if ($knowledgeDump !== '') { $detailParts[] = 'Data dump updated (' . number_format(mb_strlen($knowledgeDump)) . ' chars)'; }
+        $detailParts[] = count($agentRules) . ' rule(s), ' . count($allowed) . ' table permission(s)';
             log_training($mysqli, $id, $agent['name'], $myEmail, 'Updated knowledge & settings', implode("\n\n", $detailParts));
 
             $message = 'Details, knowledge, KRAs, rules & permissions saved.';
@@ -155,6 +153,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $message = 'Training example removed.';
             $messageType = 'success';
         }
+    } elseif ($action === 'upload_avatar') {
+        // Upload an icon / image for this agent.
+        if (!isset($_FILES['avatar']) || $_FILES['avatar']['error'] !== UPLOAD_ERR_OK) {
+            $message = 'Image upload failed. Please try again.'; $messageType = 'error';
+        } else {
+            $f = $_FILES['avatar'];
+            $info = @getimagesize($f['tmp_name']);
+            $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp'];
+            $mime = $info['mime'] ?? '';
+            if ($f['size'] > 3 * 1024 * 1024) {
+                $message = 'Image is too large (max 3MB).'; $messageType = 'error';
+            } elseif (!$info || !isset($allowed[$mime])) {
+                $message = 'Please upload a JPG, PNG, GIF or WebP image.'; $messageType = 'error';
+            } else {
+                $dir = __DIR__ . '/uploads/avatars';
+                if (!is_dir($dir)) { @mkdir($dir, 0775, true); }
+                $fname = 'agent_' . $id . '_' . substr(md5(uniqid('', true)), 0, 8) . '.' . $allowed[$mime];
+                if (move_uploaded_file($f['tmp_name'], $dir . '/' . $fname)) {
+                    $old = $agent['avatar'] ?? '';
+                    $rel = 'uploads/avatars/' . $fname;
+                    $up = $mysqli->prepare('UPDATE agents SET avatar = ? WHERE id = ?');
+                    $up->bind_param('si', $rel, $id);
+                    $up->execute(); $up->close();
+                    if ($old && strpos($old, 'uploads/avatars/') === 0 && is_file(__DIR__ . '/' . $old)) { @unlink(__DIR__ . '/' . $old); }
+                    log_training($mysqli, $id, $agent['name'], $myEmail, 'Updated image', 'Uploaded a new agent image');
+                    $message = 'Agent image updated.'; $messageType = 'success';
+                } else {
+                    $message = 'Could not save the image.'; $messageType = 'error';
+                }
+            }
+        }
+    } elseif ($action === 'remove_avatar') {
+        $old = $agent['avatar'] ?? '';
+        $mysqli->query('UPDATE agents SET avatar = NULL WHERE id = ' . $id);
+        if ($old && strpos($old, 'uploads/avatars/') === 0 && is_file(__DIR__ . '/' . $old)) { @unlink(__DIR__ . '/' . $old); }
+        $message = 'Agent image removed.'; $messageType = 'success';
+    } elseif ($action === 'save_connectors' && $isAdmin) {
+        // Enable/disable third-party connectors for this agent + store credentials.
+        $catalog   = connector_catalog();
+        $enabledIn = $_POST['conn_enabled'] ?? [];
+        $cfgIn     = $_POST['conn_cfg'] ?? [];
+        $connCount = 0;
+        foreach ($catalog as $key => $def) {
+            $enabled = is_array($enabledIn) && !empty($enabledIn[$key]);
+            $fields  = (is_array($cfgIn) && isset($cfgIn[$key]) && is_array($cfgIn[$key])) ? $cfgIn[$key] : [];
+            [$status, $clean] = validate_connector($def, $fields);
+            if (!$enabled) { $status = 'disabled'; }
+            $cfgJson = json_encode($clean, JSON_UNESCAPED_UNICODE);
+            $en = $enabled ? 1 : 0;
+            $stmt = $mysqli->prepare(
+                'INSERT INTO agent_connectors (agent_id, connector_key, enabled, config, status)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), config = VALUES(config), status = VALUES(status)'
+            );
+            $stmt->bind_param('isiss', $id, $key, $en, $cfgJson, $status);
+            $stmt->execute();
+            $stmt->close();
+            if ($enabled) { $connCount++; }
+        }
+        log_training($mysqli, $id, $agent['name'], $myEmail, 'Updated connectors', $connCount . ' connector(s) enabled');
+        $message = 'Connectors saved.';
+        $messageType = 'success';
     } elseif ($action === 'save_access' && $isAdmin) {
         // Grant/revoke which non-admin users can access THIS agent.
         $picked = $_POST['users'] ?? [];
@@ -202,13 +262,17 @@ while ($row = $tr->fetch_assoc()) { $allTables[] = $row['table_name']; }
 $agentTables = json_decode($agent['table_permissions'] ?? '[]', true);
 if (!is_array($agentTables)) { $agentTables = []; }
 
-// KRAs for this agent.
-$agentKras = json_decode($agent['kra'] ?? '[]', true);
-if (!is_array($agentKras)) { $agentKras = []; }
-
 // Per-agent rules.
 $agentRules = json_decode($agent['rules'] ?? '[]', true);
 if (!is_array($agentRules)) { $agentRules = []; }
+
+// Extraction stats from the last "Training" data-dump ingest (for the right-side card).
+$dumpMeta = json_decode($agent['knowledge_dump_meta'] ?? 'null', true);
+if (!is_array($dumpMeta)) { $dumpMeta = null; }
+
+// Third-party connectors: catalog + this agent's saved state.
+$connectorCatalog = connector_catalog();
+$agentConnectors  = agent_connectors_map($mysqli, $id);
 
 // Non-admin users + which of them can access this agent (for the User & Permission tab).
 $normalUsers = [];
@@ -283,6 +347,13 @@ $tstmt->close();
 
     .agent-head { display: flex; align-items: center; gap: 16px; margin-bottom: 8px; }
     .avatar { width: 54px; height: 54px; border-radius: 12px; background: linear-gradient(135deg,#4f46e5,#7c3aed); color:#fff; display:flex; align-items:center; justify-content:center; font-size:1.5rem; font-weight:700; }
+    .avatar-wrap { position: relative; display: inline-block; cursor: pointer; }
+    .avatar-img { width: 54px; height: 54px; border-radius: 12px; object-fit: cover; display: block; }
+    .avatar-wrap .cam { position: absolute; right: -6px; bottom: -6px; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff; font-size: .68rem; display: flex; align-items: center; justify-content: center; border: 2px solid var(--card); }
+    .avatar-actions { margin-top: 6px; display: flex; gap: 12px; }
+    .mini-link { background: none; border: none; padding: 0; color: var(--accent); font-size: .78rem; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .mini-link:hover { text-decoration: underline; }
+    .mini-link.danger { color: #dc2626; }
     .agent-head .meta h1 { font-size: 1.4rem; }
     .agent-head .meta span { color: var(--muted); font-size: .9rem; }
 
@@ -340,6 +411,45 @@ $tstmt->close();
     .rule-remove:hover { background: #fecaca; }
     .add-rule { background: #eef2ff; color: #3730a3; border: 1px dashed #818cf8; padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: .875rem; font-weight: 600; margin-top: 4px; }
     .add-rule:hover { background: #e0e7ff; }
+
+    /* Training ingest — "useful data extracted" card */
+    .useful-card .stat { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 7px 0; border-bottom: 1px dashed var(--border); font-size: .82rem; }
+    .useful-card .stat b { font-size: .95rem; }
+    .qbadge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .72rem; font-weight: 700; text-transform: uppercase; }
+    .qbadge.high { background: #dcfce7; color: #166534; }
+    .qbadge.medium { background: #fef9c3; color: #854d0e; }
+    .qbadge.low { background: #fee2e2; color: #991b1b; }
+    .useful-empty { color: var(--muted); font-size: .85rem; line-height: 1.5; }
+    .useful-facts { margin: 8px 0 0; padding-left: 18px; }
+    .useful-facts li { font-size: .8rem; margin-bottom: 4px; }
+    .link-stat { font-size: .76rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; margin-top: 6px; word-break: break-all; }
+    .mini-spin { display: inline-block; width: 13px; height: 13px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Connectors */
+    .conn-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(258px, 1fr)); gap: 14px; }
+    .conn-card { border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; transition: border-color .15s, box-shadow .15s; }
+    .conn-card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .conn-top { display: flex; align-items: center; gap: 12px; }
+    .conn-badge { width: 38px; height: 38px; border-radius: 9px; color: #fff; font-weight: 700; font-size: .82rem; display: flex; align-items: center; justify-content: center; flex-shrink: 0; letter-spacing: .5px; }
+    .conn-meta { flex: 1; min-width: 0; }
+    .conn-name { font-weight: 600; font-size: .95rem; }
+    .conn-cat { color: var(--muted); font-size: .74rem; }
+    .conn-desc { color: var(--muted); font-size: .82rem; line-height: 1.45; margin: 0; }
+    .conn-fields { display: flex; flex-direction: column; gap: 6px; }
+    .conn-flabel { font-size: .74rem; font-weight: 600; color: var(--muted); }
+    .conn-fields input { width: 100%; padding: 9px 10px; font-size: .85rem; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: var(--text); }
+    .conn-status { align-self: flex-start; font-size: .7rem; font-weight: 700; padding: 2px 9px; border-radius: 999px; text-transform: uppercase; letter-spacing: .3px; }
+    .conn-status.ok { background: #dcfce7; color: #166534; }
+    .conn-status.err { background: #fee2e2; color: #991b1b; }
+    .conn-status.muted { background: #f1f5f9; color: #64748b; }
+    .conn-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex-shrink: 0; }
+    .conn-switch input { opacity: 0; width: 0; height: 0; }
+    .conn-slider { position: absolute; inset: 0; background: #cbd5e1; border-radius: 999px; cursor: pointer; transition: .2s; }
+    .conn-slider::before { content: ""; position: absolute; height: 16px; width: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .2s; }
+    .conn-switch input:checked + .conn-slider { background: var(--accent); }
+    .conn-switch input:checked + .conn-slider::before { transform: translateX(18px); }
+    .conn-switch input:disabled + .conn-slider { opacity: .5; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -348,9 +458,12 @@ $tstmt->close();
         <nav>
             <a href="create_agent.php">➕ Create Agent</a>
             <a href="agents.php" class="active">👥 Agent List</a>
+            <a href="create_task.php">🧩 Create Task</a>
+            <a href="process.php">🗂 Task</a>
             <a href="departments.php">🏢 Department</a>
-            <a href="playground.php">🧪 Playground</a>
-            <a href="tasks.php">📋 Task Logs</a>
+            <a href="activity.php">📈 Activity</a>
+            <a href="schedule.php">⏰ Scheduled</a>
+            <a href="history.php">🗂️ History</a>
             <?php if ($isAdmin): ?><a href="users.php">🔑 Users</a><a href="golden_rules.php">⭐ Golden Rules</a><?php endif; ?>
         </nav>
         <div class="spacer"></div>
@@ -375,10 +488,30 @@ $tstmt->close();
 
             <div class="card">
                 <div class="agent-head">
-                    <div class="avatar"><?= strtoupper(substr($agent['name'], 0, 1)) ?></div>
+                    <form method="post" action="?id=<?= $id ?>" enctype="multipart/form-data" id="avatarForm">
+                        <input type="hidden" name="action" value="upload_avatar">
+                        <label class="avatar-wrap" title="Upload an image for this agent">
+                            <?php if (!empty($agent['avatar'])): ?>
+                                <img class="avatar-img" src="<?= htmlspecialchars($agent['avatar']) ?>?v=<?= time() ?>" alt="<?= htmlspecialchars($agent['name']) ?>">
+                            <?php else: ?>
+                                <div class="avatar"><?= strtoupper(substr($agent['name'], 0, 1)) ?></div>
+                            <?php endif; ?>
+                            <span class="cam" aria-hidden="true">📷</span>
+                            <input type="file" name="avatar" accept="image/png,image/jpeg,image/gif,image/webp" id="avatarInput" hidden>
+                        </label>
+                    </form>
                     <div class="meta">
                         <h1><?= htmlspecialchars($agent['name']) ?></h1>
                         <span><?= htmlspecialchars($agent['position']) ?> · <?= htmlspecialchars($agent['department']) ?></span>
+                        <div class="avatar-actions">
+                            <label for="avatarInput" class="mini-link">Upload image</label>
+                            <?php if (!empty($agent['avatar'])): ?>
+                                <form method="post" action="?id=<?= $id ?>" style="display:inline;">
+                                    <input type="hidden" name="action" value="remove_avatar">
+                                    <button type="submit" class="mini-link danger">Remove</button>
+                                </form>
+                            <?php endif; ?>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -386,11 +519,10 @@ $tstmt->close();
             <div class="card">
                 <div class="tabs">
                     <button class="tab-btn active" data-tab="details">Details</button>
-                    <button class="tab-btn" data-tab="knowledge">Knowledge</button>
-                    <button class="tab-btn" data-tab="kra">KRA</button>
+                    <button class="tab-btn" data-tab="dump">Training</button>
                     <button class="tab-btn" data-tab="rules">Rules</button>
                     <button class="tab-btn" data-tab="permissions">Table Access</button>
-                    <button class="tab-btn" data-tab="training">Training <span style="opacity:.6">(<?= count($training) ?>)</span></button>
+                    <button class="tab-btn" data-tab="connectors">Connectors</button>
                     <?php if ($isAdmin): ?><button class="tab-btn" data-tab="users">User &amp; Permission</button><?php endif; ?>
                 </div>
 
@@ -441,32 +573,42 @@ $tstmt->close();
                         </div>
                     </div>
 
-                    <div class="tab-pane" data-pane="knowledge">
-                        <h2>Knowledge Base</h2>
-                        <p class="sub">Facts, policies and context the AI should always know.</p>
+                    <div class="tab-pane" data-pane="dump">
+                        <h2>Training</h2>
+                        <p class="sub">Everything this agent knows. Type facts directly into the knowledge base, or dump raw data / a link below and let Claude clean it into knowledge.</p>
+
                         <div class="field">
-                            <label for="knowledge">Knowledge</label>
-                            <textarea id="knowledge" name="knowledge"
+                            <label for="knowledge">Knowledge base — facts the agent should always know</label>
+                            <textarea id="knowledge" name="knowledge" style="min-height:150px;"
                                 placeholder="e.g. Business hours are 9am–6pm. Refund window is 30 days..."><?= htmlspecialchars($agent['knowledge'] ?? '') ?></textarea>
                         </div>
-                    </div>
 
-                    <div class="tab-pane" data-pane="kra">
-                        <h2>KRA — Key Result Areas</h2>
-                        <p class="sub">The agent's responsibilities and objectives. It uses these to know what to do and what else it should be doing.</p>
-                        <div id="kraWrap">
-                            <?php
-                            $kraList = $agentKras ?: [''];
-                            foreach ($kraList as $i => $k): ?>
-                                <div class="kra-row">
-                                    <span class="kra-num"><?= $i + 1 ?></span>
-                                    <input type="text" name="kra[]" value="<?= htmlspecialchars($k) ?>"
-                                           placeholder="e.g. Respond to every customer within 2 minutes">
-                                    <button type="button" class="kra-remove" title="Remove">&times;</button>
-                                </div>
-                            <?php endforeach; ?>
+                        <hr style="border:none; border-top:1px solid var(--border); margin:24px 0;">
+                        <h2 style="font-size:1.05rem;">Teach from raw data or a link</h2>
+                        <p class="sub">Paste notes, copied data, FAQs or a URL — Claude reads it, throws away the noise, and keeps only what's useful.</p>
+
+                        <div class="field">
+                            <label for="dump_raw">Paste data or a link to train on</label>
+                            <textarea id="dump_raw" style="min-height:140px;"
+                                placeholder="Paste raw notes, copied data, FAQs — or a URL like https://example.com/help ...&#10;Claude will read it, throw away the noise, and keep only what's useful."></textarea>
                         </div>
-                        <button type="button" class="add-kra" id="addKra">+ Add KRA</button>
+                        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:6px;">
+                            <button type="button" class="btn" id="btnIngest">Process &amp; Train</button>
+                            <label style="font-size:.85rem; display:flex; align-items:center; gap:6px; cursor:pointer;">
+                                <input type="checkbox" id="dump_replace" style="width:16px;height:16px;"> Replace existing knowledge
+                            </label>
+                            <span id="ingestStatus" class="sub" style="margin:0;"></span>
+                        </div>
+
+                        <div class="field" style="margin-top:20px;">
+                            <label for="knowledge_dump">Stored training knowledge (editable)</label>
+                            <textarea id="knowledge_dump" name="knowledge_dump" style="min-height:240px;"
+                                placeholder="Processed knowledge appears here after training. You can also edit it directly and click Save changes."><?= htmlspecialchars($agent['knowledge_dump'] ?? '') ?></textarea>
+                            <p class="sub" style="margin-top:8px;">
+                                <span id="dumpChars"><?= number_format(mb_strlen($agent['knowledge_dump'] ?? '')) ?></span> characters stored ·
+                                processing saves automatically; manual edits need <strong>Save changes</strong>.
+                            </p>
+                        </div>
                     </div>
 
                     <div class="tab-pane" data-pane="rules">
@@ -506,48 +648,59 @@ $tstmt->close();
                     </div>
                 </form>
 
-                <!-- TRAINING (chatbot style) -->
-                <div class="tab-pane" data-pane="training">
-                    <h2>Training</h2>
-                    <p class="sub">Teach the AI by adding example conversations. Stored with this agent.</p>
-
-                    <div class="chat">
-                        <?php if (empty($training)): ?>
-                            <div class="empty">No training examples yet. Add your first one below.</div>
-                        <?php else: ?>
-                            <?php foreach ($training as $i => $t): ?>
-                                <div class="pair">
-                                    <div class="bubble user"><?= htmlspecialchars($t['user']) ?></div>
-                                    <div class="bubble bot"><?= htmlspecialchars($t['bot']) ?></div>
-                                    <div class="row">
-                                        <span class="ts"><?= htmlspecialchars($t['ts'] ?? '') ?></span>
-                                        <form method="post" action="?id=<?= $id ?>" onsubmit="return confirm('Remove this training example?');" style="margin-left:auto;">
-                                            <input type="hidden" name="action" value="delete_training">
-                                            <input type="hidden" name="index" value="<?= $i ?>">
-                                            <button class="del" type="submit">Delete</button>
-                                        </form>
-                                    </div>
-                                </div>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </div>
-
+                <!-- CONNECTORS (third-party / MCP-style tools this agent can use) -->
+                <div class="tab-pane" data-pane="connectors">
+                    <h2>Connectors</h2>
+                    <p class="sub"><?= $isAdmin
+                        ? 'Give this agent access to third-party tools. Turn one on, add its credentials, and save — the agent can then use it to get work done.'
+                        : 'Third-party tools this agent can use. Only admins can change these.' ?></p>
                     <form method="post" action="?id=<?= $id ?>">
-                        <input type="hidden" name="action" value="add_training">
-                        <div class="train-form">
-                            <div class="field" style="margin:0;">
-                                <label for="user_msg">User says</label>
-                                <textarea id="user_msg" name="user_msg" placeholder="What's your refund policy?" required></textarea>
+                        <input type="hidden" name="action" value="save_connectors">
+                        <div class="conn-grid">
+                        <?php foreach ($connectorCatalog as $key => $def):
+                            $state = $agentConnectors[$key] ?? ['enabled' => false, 'config' => [], 'status' => 'not_configured'];
+                            $on = $state['enabled'];
+                            $st = $on ? $state['status'] : 'disabled';
+                            $badges = [
+                                'connected'      => ['Connected', 'ok'],
+                                'error'          => ['Check creds', 'err'],
+                                'not_configured' => ['Not set', 'muted'],
+                                'disabled'       => ['Off', 'muted'],
+                            ];
+                            $badge = $badges[$st] ?? ['—', 'muted'];
+                        ?>
+                            <div class="conn-card <?= $on ? 'on' : '' ?>" data-key="<?= htmlspecialchars($key) ?>">
+                                <div class="conn-top">
+                                    <span class="conn-badge" style="background:<?= htmlspecialchars($def['color']) ?>"><?= htmlspecialchars($def['initials']) ?></span>
+                                    <div class="conn-meta">
+                                        <div class="conn-name"><?= htmlspecialchars($def['name']) ?></div>
+                                        <div class="conn-cat"><?= htmlspecialchars($def['category']) ?></div>
+                                    </div>
+                                    <label class="conn-switch">
+                                        <input type="checkbox" class="conn-toggle" name="conn_enabled[<?= htmlspecialchars($key) ?>]" value="1"
+                                            <?= $on ? 'checked' : '' ?> <?= $isAdmin ? '' : 'disabled' ?>>
+                                        <span class="conn-slider"></span>
+                                    </label>
+                                </div>
+                                <p class="conn-desc"><?= htmlspecialchars($def['desc']) ?></p>
+                                <div class="conn-fields" <?= $on ? '' : 'style="display:none;"' ?>>
+                                    <?php foreach ($def['fields'] as $f): ?>
+                                        <label class="conn-flabel"><?= htmlspecialchars($f['label']) ?></label>
+                                        <input type="<?= htmlspecialchars($f['type']) ?>" autocomplete="off"
+                                               name="conn_cfg[<?= htmlspecialchars($key) ?>][<?= htmlspecialchars($f['key']) ?>]"
+                                               value="<?= htmlspecialchars($state['config'][$f['key']] ?? '') ?>"
+                                               placeholder="<?= htmlspecialchars($f['placeholder']) ?>" <?= $isAdmin ? '' : 'disabled' ?>>
+                                    <?php endforeach; ?>
+                                </div>
+                                <div class="conn-status <?= $badge[1] ?>"><?= $badge[0] ?></div>
                             </div>
-                            <div class="field" style="margin:0;">
-                                <label for="bot_msg">AI should reply</label>
-                                <textarea id="bot_msg" name="bot_msg" placeholder="We offer full refunds within 30 days." required></textarea>
-                            </div>
-                            <div class="field" style="margin:0; align-self:end;">
-                                <label>&nbsp;</label>
-                                <button type="submit" class="btn">Train</button>
-                            </div>
+                        <?php endforeach; ?>
                         </div>
+                        <?php if ($isAdmin): ?>
+                        <div style="border-top:1px solid var(--border); padding-top:16px; margin-top:18px;">
+                            <button type="submit" class="btn">Save connectors</button>
+                        </div>
+                        <?php endif; ?>
                     </form>
                 </div>
 
@@ -581,8 +734,14 @@ $tstmt->close();
           </div><!-- /col-main -->
 
           <div class="col-side">
+            <div class="timeline-card useful-card" id="usefulCard" style="margin-bottom:18px;">
+                <h3>Useful data extracted</h3>
+                <p class="sub">What Claude distilled from your last Training dump.</p>
+                <div id="usefulBody"></div>
+            </div>
+
             <div class="timeline-card">
-                <h3>🕒 Training Timeline</h3>
+                <h3>Training Timeline</h3>
                 <p class="sub">What has been trained on this agent, by whom.</p>
                 <?php if (empty($timeline)): ?>
                     <div class="tl-empty">No training activity yet. Save knowledge or add a training example to start the timeline.</div>
@@ -609,35 +768,13 @@ $tstmt->close();
         document.getElementById('sidebar').classList.toggle('collapsed');
     });
 
-    // KRA rows: add / remove
-    const kraWrap = document.getElementById('kraWrap');
-    function renumberKra() {
-        kraWrap.querySelectorAll('.kra-row').forEach(function (row, i) {
-            row.querySelector('.kra-num').textContent = i + 1;
+    // Auto-submit the avatar form when an image is chosen.
+    const avatarInput = document.getElementById('avatarInput');
+    if (avatarInput) {
+        avatarInput.addEventListener('change', function () {
+            if (this.files && this.files.length) { document.getElementById('avatarForm').submit(); }
         });
     }
-    document.getElementById('addKra').addEventListener('click', function () {
-        const row = document.createElement('div');
-        row.className = 'kra-row';
-        row.innerHTML =
-            '<span class="kra-num"></span>' +
-            '<input type="text" name="kra[]" placeholder="Add another responsibility">' +
-            '<button type="button" class="kra-remove" title="Remove">&times;</button>';
-        kraWrap.appendChild(row);
-        renumberKra();
-        row.querySelector('input').focus();
-    });
-    kraWrap.addEventListener('click', function (e) {
-        if (e.target.classList.contains('kra-remove')) {
-            const rows = kraWrap.querySelectorAll('.kra-row');
-            if (rows.length > 1) {
-                e.target.closest('.kra-row').remove();
-            } else {
-                e.target.closest('.kra-row').querySelector('input').value = '';
-            }
-            renumberKra();
-        }
-    });
 
     // Rule rows: add / remove
     const ruleWrap = document.getElementById('ruleWrap');
@@ -676,16 +813,90 @@ $tstmt->close();
     function showTab(tab) {
         tabBtns.forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
         panes.forEach(p => p.classList.toggle('active', p.dataset.pane === tab));
-        // The shared Save bar belongs to the details form only (not training / users).
-        saveBar.style.display = (tab === 'training' || tab === 'users') ? 'none' : 'block';
+        // The shared Save bar belongs to the details form only (connectors / users have their own).
+        saveBar.style.display = (tab === 'connectors' || tab === 'users') ? 'none' : 'block';
     }
     tabBtns.forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
 
-    // If the last action was a training change, reopen the training tab.
-    <?php if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array(($_POST['action'] ?? ''), ['add_training','delete_training'], true)): ?>
-        showTab('training');
-    <?php endif; ?>
+    // Connectors: reveal credential fields when a connector is switched on.
+    document.querySelectorAll('.conn-toggle').forEach(function (t) {
+        t.addEventListener('change', function () {
+            const card = t.closest('.conn-card');
+            const fields = card.querySelector('.conn-fields');
+            card.classList.toggle('on', t.checked);
+            if (fields) { fields.style.display = t.checked ? 'flex' : 'none'; }
+        });
+    });
+
+    // ---- Training: data-dump ingest through Claude ----
+    const dumpMeta = <?= $dumpMeta ? json_encode($dumpMeta, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) : 'null' ?>;
+    const usefulBody   = document.getElementById('usefulBody');
+    const btnIngest    = document.getElementById('btnIngest');
+    const rawBox       = document.getElementById('dump_raw');
+    const storedBox    = document.getElementById('knowledge_dump');
+    const dumpChars    = document.getElementById('dumpChars');
+    const ingestStatus = document.getElementById('ingestStatus');
+
+    function esc(s) { return (s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+    function fmt(n) { return (n || 0).toLocaleString(); }
+
+    function renderUseful(m) {
+        if (!m) {
+            usefulBody.innerHTML = '<div class="useful-empty">No training dump processed yet. Paste data or a link in the <strong>Training</strong> tab and click <strong>Process &amp; Train</strong>.</div>';
+            return;
+        }
+        let facts = '';
+        if (m.facts && m.facts.length) {
+            facts = '<div style="margin-top:10px;font-weight:600;font-size:.8rem;">Key facts</div><ul class="useful-facts">' +
+                m.facts.slice(0, 8).map(f => `<li>${esc(f)}</li>`).join('') +
+                (m.facts_count > 8 ? `<li class="sub">+${m.facts_count - 8} more…</li>` : '') + '</ul>';
+        }
+        let links = '';
+        if (m.links && m.links.length) {
+            links = '<div style="margin-top:10px;font-weight:600;font-size:.8rem;">Links processed</div>' +
+                m.links.map(l => `<div class="link-stat">${l.fetched ? '✓' : '✕'} ${esc(l.url)}<br><span class="sub">${l.fetched ? fmt(l.chars) + ' chars read' : esc(l.note)}</span></div>`).join('');
+        }
+        usefulBody.innerHTML =
+            `<div class="stat"><span>Quality of source</span><span class="qbadge ${esc(m.quality)}">${esc(m.quality)}</span></div>` +
+            `<div class="stat"><span>Facts extracted</span><b>${fmt(m.facts_count)}</b></div>` +
+            `<div class="stat"><span>Useful knowledge</span><b>${fmt(m.output_chars)} chars</b></div>` +
+            `<div class="stat"><span>From input</span><span>${fmt(m.input_chars)} chars · ${m.ratio}% kept</span></div>` +
+            `<div class="stat"><span>Total stored</span><span>${fmt(m.total_chars)} chars</span></div>` +
+            (m.summary ? `<p class="sub" style="margin-top:10px;">${esc(m.summary)}</p>` : '') +
+            (m.discarded ? `<p class="sub" style="margin-top:4px;opacity:.8;">Ignored noise: ${esc(m.discarded)}</p>` : '') +
+            facts + links +
+            (m.last_at ? `<p class="sub" style="margin-top:10px;">Last trained: ${esc(m.last_at)}</p>` : '');
+    }
+    renderUseful(dumpMeta);
+
+    if (btnIngest) {
+        btnIngest.addEventListener('click', function () {
+            const raw = rawBox.value.trim();
+            if (!raw) { ingestStatus.textContent = 'Paste some text or a link first.'; return; }
+            btnIngest.disabled = true;
+            ingestStatus.innerHTML = '<span class="mini-spin"></span> Sending to Claude — cleaning and structuring…';
+            const body = new URLSearchParams({
+                id: '<?= $id ?>',
+                raw: raw,
+                mode: document.getElementById('dump_replace').checked ? 'replace' : 'append'
+            });
+            fetch('train_ingest.php', { method: 'POST', credentials: 'same-origin', body })
+                .then(r => r.json())
+                .then(d => {
+                    btnIngest.disabled = false;
+                    if (!d.ok) { ingestStatus.textContent = '⚠ ' + (d.error || 'Failed.'); return; }
+                    storedBox.value = d.full_dump;
+                    dumpChars.textContent = fmt((d.full_dump || '').length);
+                    rawBox.value = '';
+                    renderUseful(d.meta);
+                    ingestStatus.textContent = '✓ Trained — ' + d.meta.facts_count + ' fact(s) added, ' + d.meta.output_chars + ' useful chars.';
+                })
+                .catch(() => { btnIngest.disabled = false; ingestStatus.textContent = '⚠ Network error.'; });
+        });
+        storedBox.addEventListener('input', () => { dumpChars.textContent = fmt(storedBox.value.length); });
+    }
 </script>
 <?php include __DIR__ . '/chat_widget.php'; ?>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>

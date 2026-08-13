@@ -7,6 +7,7 @@ require __DIR__ . '/db.php';
 require __DIR__ . '/claude_client.php';
 require __DIR__ . '/agent_runtime.php';
 require __DIR__ . '/sql_exec.php';
+require __DIR__ . '/openai_client.php';
 require_once __DIR__ . '/config.php';
 
 header('Content-Type: application/json');
@@ -20,11 +21,41 @@ if (!$isAdmin) {
     exit;
 }
 
+// Release the session lock now — nothing below writes to the session, and holding
+// it would block the Activity board's live polling during long agent calls.
+session_write_close();
+
 function save_msg(mysqli $mysqli, string $email, string $sender, string $body): void {
     $stmt = $mysqli->prepare('INSERT INTO chat_messages (user_email, sender, body) VALUES (?, ?, ?)');
     $stmt->bind_param('sss', $email, $sender, $body);
     $stmt->execute();
     $stmt->close();
+}
+
+/**
+ * Suggest a "jump to" markdown link based on the write statement just executed,
+ * so the admin can click straight through to the affected record/page.
+ */
+function guess_jump_link(string $sql, int $insertId): string {
+    $isInsert = (bool) preg_match('/^\s*insert\s+into\s+`?([a-z_]+)`?/i', $sql, $m1);
+    $table = '';
+    if ($isInsert) {
+        $table = strtolower($m1[1]);
+    } elseif (preg_match('/^\s*(?:update|delete)\s+(?:from\s+)?`?([a-z_]+)`?/i', $sql, $m2)) {
+        $table = strtolower($m2[1]);
+    }
+
+    switch ($table) {
+        case 'agents':
+            if ($isInsert && $insertId > 0)                     return "[▶ Open the new agent](agent_view.php?id={$insertId})";
+            if (preg_match('/where\s+id\s*=\s*(\d+)/i', $sql, $w)) return "[▶ Open this agent](agent_view.php?id={$w[1]})";
+            return "[▶ Open the agent list](agents.php)";
+        case 'departments':  return "[▶ Open Departments](departments.php)";
+        case 'users':        return "[▶ Open Users](users.php)";
+        case 'golden_rules': return "[▶ Open Golden Rules](golden_rules.php)";
+        case 'tasks':        return "[▶ Open Task Logs](tasks.php)";
+        default:             return '';
+    }
 }
 
 /**
@@ -113,10 +144,11 @@ if ($action === 'send') {
 
     $routerSystem =
         "You are the Master AI — the admin's orchestrator and database operator for this AI-agents platform.\n\n" .
-        "You can do THREE kinds of things:\n" .
+        "You can do FOUR kinds of things:\n" .
         "1) assign  — delegate a work task to one of the sub-agents below.\n" .
         "2) sql     — read or change the platform's database directly (create/edit/delete agents, departments, users, rules, etc.).\n" .
-        "3) clarify — ask the admin a question, or confirm your understanding, before acting.\n\n" .
+        "3) image   — generate a graphic / image with AI (e.g. a social-media post visual, banner, logo idea).\n" .
+        "4) clarify — ask the admin a question, or confirm your understanding, before acting.\n\n" .
         "AVAILABLE AGENTS:\n" . implode("\n", $roster) . "\n\n" .
         "DATABASE SCHEMA (MySQL/MariaDB):\n" . $schema . "\n" .
         "Notes: users.role 1=admin,0=user. agents.department_id references departments.id — when creating an agent, " .
@@ -125,20 +157,27 @@ if ($action === 'send') {
         "agents.name is UNIQUE. JSON columns (kra, rules, training, table_permissions) hold JSON arrays.\n\n" .
         "Respond with a JSON object of this exact shape (include only the fields relevant to the action):\n" .
         "{\n" .
-        "  \"action\": \"assign\" | \"sql\" | \"clarify\",\n" .
+        "  \"action\": \"assign\" | \"sql\" | \"image\" | \"clarify\",\n" .
         "  \"agent_id\": <number or null, for assign>,\n" .
         "  \"needs_tables\": [<table names the assigned agent must read; [] if none>],\n" .
         "  \"sql\": \"<a SINGLE SQL statement, for the sql action>\",\n" .
         "  \"kind\": \"read\" | \"write\"  (for sql: read = SELECT/SHOW, write = INSERT/UPDATE/DELETE/DDL),\n" .
+        "  \"image_prompt\": \"<for the image action: a detailed visual description of the graphic to create>\",\n" .
         "  \"message\": \"<what to say to the admin: your plan/answer, or a clarifying/confirmation question>\"\n" .
         "}\n" .
         "Rules of behaviour:\n" .
         "- The messages include the earlier conversation; treat the LAST user message as the current request (it may be a follow-up).\n" .
-        "- When the admin asks you to CREATE, UPDATE or DELETE data, use action=sql with a single statement. Writes are shown to the admin to confirm before they run — so it is fine to propose them.\n" .
+        "- When the admin asks you to CREATE, UPDATE or DELETE data, use action=sql with a single statement. Writes RUN IMMEDIATELY with no confirmation step, so make the statement precise and correct. If the request is destructive or ambiguous (e.g. delete without a clear target), use action=clarify first.\n" .
         "- If you are missing information needed to build a correct statement (an ambiguous name, which department, etc.), use action=clarify and ask ONE concise question instead of guessing.\n" .
         "- Use action=sql kind=read to look things up (counts, lists) — reads run immediately.\n" .
+        "- Use action=image when the admin wants a graphic/visual created (social post image, banner, ad creative). Put a rich, detailed visual description in image_prompt (style, subject, colours, mood, any on-image text).\n" .
         "- Use action=assign for operational work a sub-agent should do (writing content, replying to a customer, etc.), respecting each agent's Rules.\n" .
-        "- Never invent columns or tables not in the schema above.";
+        "- Never invent columns or tables not in the schema above.\n\n" .
+        "FORMATTING your \"message\" (it renders as Markdown in the chat):\n" .
+        "- Use short paragraphs and **bold** for emphasis. Use a Markdown table when presenting structured data (lists of agents, metrics, a plan with steps).\n" .
+        "- To show a simple bar chart, include a fenced block that starts with ```chart and contains JSON like {\"title\":\"Weekly reach\",\"data\":[{\"label\":\"Mon\",\"value\":120},{\"label\":\"Tue\",\"value\":90}]}.\n" .
+        "- When you need the admin to confirm or choose an option, include a fenced block that starts with ```confirm and contains JSON like {\"text\":\"Post this to Facebook now?\",\"options\":[{\"label\":\"Yes, post it\",\"send\":\"yes, post it\"},{\"label\":\"Cancel\",\"send\":\"cancel\"}]}. Clicking a button sends that text back to you as the next message.\n" .
+        "- Keep formatting clean and purposeful — don't overuse bold or emojis.";
 
     // Hand the router the recent conversation so it remembers what was already done.
     $history = history_messages($mysqli);
@@ -160,19 +199,46 @@ if ($action === 'send') {
         if ($sql === '') {
             save_msg($mysqli, $email, 'assistant', $decMsg !== '' ? $decMsg : 'I need a SQL statement to do that.');
         } elseif ($kind === 'read' || is_read_query($sql)) {
+            // Read runs in the background; show only the result, not the raw query.
             $rr = run_sql_read($mysqli, $sql);
             $prefix = $decMsg !== '' ? $decMsg . "\n\n" : '';
-            save_msg($mysqli, $email, 'assistant', $prefix . "🔎 Query:\n" . $sql . "\n\nResult:\n" . $rr['text']);
+            save_msg($mysqli, $email, 'assistant', $prefix . $rr['text']);
         } else {
-            // Write — store as a pending op for the admin to confirm.
-            $desc = $decMsg !== '' ? $decMsg : 'Database change';
-            $stmt = $mysqli->prepare("INSERT INTO sql_ops (user_email, description, query, status) VALUES (?, ?, ?, 'pending')");
-            $stmt->bind_param('sss', $email, $desc, $sql);
-            $stmt->execute();
-            $stmt->close();
-            save_msg($mysqli, $email, 'assistant',
-                ($decMsg !== '' ? $decMsg . "\n\n" : '') .
-                "🛠️ I'd like to run this database change — please review and confirm below.");
+            // Write — run it silently in the background; surface only the outcome + link.
+            $wr = run_sql_write($mysqli, $sql);
+            $insertId = (int) $mysqli->insert_id;
+            if ($wr['ok']) {
+                $link = guess_jump_link($sql, $insertId);
+                save_msg($mysqli, $email, 'assistant',
+                    ($decMsg !== '' ? $decMsg . "\n\n" : '') .
+                    "✅ Done — " . $wr['text'] .
+                    ($link !== '' ? "\n\n" . $link : ''));
+            } else {
+                save_msg($mysqli, $email, 'assistant',
+                    ($decMsg !== '' ? $decMsg . "\n\n" : '') .
+                    "⚠️ I couldn't complete that: " . $wr['text']);
+            }
+        }
+        echo json_encode(feed_payload($mysqli, $isAdmin));
+        exit;
+    }
+
+    // --- IMAGE: generate a graphic with OpenAI and post it in chat. ---
+    if ($decAction === 'image') {
+        $imgPrompt = trim($decision['image_prompt'] ?? '');
+        if ($imgPrompt === '') {
+            save_msg($mysqli, $email, 'assistant', $decMsg !== '' ? $decMsg : 'Tell me what the graphic should show and I’ll create it.');
+        } else {
+            $img = openai_generate_image($imgPrompt);
+            if ($img['ok']) {
+                save_msg($mysqli, $email, 'assistant',
+                    ($decMsg !== '' ? $decMsg . "\n\n" : '') .
+                    "🎨 Here's the graphic I created:\n\n![AI graphic](" . $img['url'] . ")");
+            } else {
+                save_msg($mysqli, $email, 'assistant',
+                    ($decMsg !== '' ? $decMsg . "\n\n" : '') .
+                    "⚠️ I couldn't generate the image: " . $img['error']);
+            }
         }
         echo json_encode(feed_payload($mysqli, $isAdmin));
         exit;
@@ -218,16 +284,23 @@ if ($action === 'send') {
         exit;
     }
 
-    // No permission needed — run it now, with the conversation as context.
+    // No permission needed — mark it "running" first so the Activity board shows it
+    // live, then execute with the conversation as context and update the outcome.
+    $insTask = $mysqli->prepare(
+        "INSERT INTO tasks (user_email, agent_id, agent_name, task, status) VALUES (?, ?, ?, ?, 'running')"
+    );
+    $insTask->bind_param('siss', $email, $agentId, $chosen['name'], $userMsg);
+    $insTask->execute();
+    $taskId = (int) $insTask->insert_id;
+    $insTask->close();
+
     $agentFull = load_agent($mysqli, $agentId);
     $run = execute_agent_task($mysqli, $agentFull, history_messages($mysqli));
     $result = $run['ok'] ? $run['text'] : ('Error: ' . $run['error']);
     $status = $run['ok'] ? 'completed' : 'failed';
 
-    $stmt = $mysqli->prepare(
-        'INSERT INTO tasks (user_email, agent_id, agent_name, task, status, result) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-    $stmt->bind_param('sissss', $email, $agentId, $chosen['name'], $userMsg, $status, $result);
+    $stmt = $mysqli->prepare('UPDATE tasks SET status = ?, result = ? WHERE id = ?');
+    $stmt->bind_param('ssi', $status, $result, $taskId);
     $stmt->execute();
     $stmt->close();
 

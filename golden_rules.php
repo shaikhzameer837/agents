@@ -94,9 +94,12 @@ while ($row = $res->fetch_assoc()) { $rules[] = $row; }
         <nav>
             <a href="create_agent.php">➕ Create Agent</a>
             <a href="agents.php">👥 Agent List</a>
+            <a href="create_task.php">🧩 Create Task</a>
+            <a href="process.php">🗂 Task</a>
             <a href="departments.php">🏢 Department</a>
-            <a href="playground.php">🧪 Playground</a>
-            <a href="tasks.php">📋 Task Logs</a>
+            <a href="activity.php">📈 Activity</a>
+            <a href="schedule.php">⏰ Scheduled</a>
+            <a href="history.php">🗂️ History</a>
             <?php if ($isAdmin): ?><a href="users.php">🔑 Users</a><a href="golden_rules.php" class="active">⭐ Golden Rules</a><?php endif; ?>
         </nav>
         <div class="spacer"></div>
@@ -156,5 +159,6 @@ while ($row = $res->fetch_assoc()) { $rules[] = $row; }
     });
 </script>
 <?php include __DIR__ . '/chat_widget.php'; ?>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>

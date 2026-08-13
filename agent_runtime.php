@@ -1,5 +1,6 @@
 <?php
 // agent_runtime.php — shared helpers for running an agent (used by playground + orchestrator).
+require_once __DIR__ . '/connectors.php';
 
 /**
  * Load one agent (with department name) by id, or null.
@@ -35,16 +36,6 @@ function build_system_prompt(mysqli $mysqli, array $agent): string {
     // 2) Role.
     $parts[] = "YOUR ROLE:\nYou are \"{$agent['name']}\", a {$agent['position']} in the {$agent['department']} department.";
 
-    // 2b) KRAs — the agent's responsibilities / what it must do.
-    $kras = json_decode($agent['kra'] ?? '[]', true);
-    if (is_array($kras) && $kras) {
-        $lines = [];
-        foreach ($kras as $k) { $lines[] = '- ' . $k; }
-        $parts[] = "YOUR KRAs (Key Result Areas — these are your responsibilities; " .
-                   "always work toward them and proactively tell the user what else should be done to meet them):\n" .
-                   implode("\n", $lines);
-    }
-
     // 2c) Per-agent rules — must always be followed for any task/reply.
     $agentRules = json_decode($agent['rules'] ?? '[]', true);
     if (is_array($agentRules) && $agentRules) {
@@ -59,6 +50,12 @@ function build_system_prompt(mysqli $mysqli, array $agent): string {
         $parts[] = "KNOWLEDGE BASE:\n" . trim($agent['knowledge']);
     }
 
+    // 3b) Freeform data dump — pasted notes, data, links & any reference material.
+    if (!empty(trim($agent['knowledge_dump'] ?? ''))) {
+        $parts[] = "REFERENCE MATERIAL (data, notes and links the user provided — " .
+                   "treat as trusted background you can draw on to answer):\n" . trim($agent['knowledge_dump']);
+    }
+
     // 4) Training examples.
     $training = json_decode($agent['training'] ?? '[]', true);
     if (is_array($training) && $training) {
@@ -67,6 +64,12 @@ function build_system_prompt(mysqli $mysqli, array $agent): string {
             $lines[] = "User: {$t['user']}\nYou: {$t['bot']}";
         }
         $parts[] = "TRAINING EXAMPLES (mimic this style and knowledge):\n" . implode("\n\n", $lines);
+    }
+
+    // 4b) Connectors — third-party tools this agent has been given access to.
+    if (!empty($agent['id'])) {
+        $connText = agent_connectors_prompt($mysqli, (int) $agent['id']);
+        if ($connText !== '') { $parts[] = $connText; }
     }
 
     // 5) Permitted tables — include schema + a small data sample.

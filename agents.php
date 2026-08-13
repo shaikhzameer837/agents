@@ -28,7 +28,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
 
 $agents = [];
 $res = $mysqli->query(
-    'SELECT a.id, a.name, d.name AS department, a.position, a.created_at,
+    'SELECT a.id, a.name, a.avatar, d.name AS department, a.position, a.created_at,
             m.name AS manager_name
      FROM agents a
      JOIN departments d ON a.department_id = d.id
@@ -78,6 +78,9 @@ while ($row = $res->fetch_assoc()) {
     tbody tr { cursor: pointer; transition: background .12s; }
     tbody tr:hover { background: #f9fafb; }
     td.name { font-weight: 600; color: var(--accent); }
+    .mini-cell { display: flex; align-items: center; gap: 10px; }
+    .mini-av { width: 30px; height: 30px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+    .mini-av.letter { background: linear-gradient(135deg,#6366f1,#a855f7); color: #fff; display: flex; align-items: center; justify-content: center; font-size: .82rem; font-weight: 700; }
     .empty { color: var(--muted); padding: 24px 0; }
     .pill { background: #eef2ff; color: #4338ca; font-size: .78rem; padding: 3px 10px; border-radius: 999px; }
     td.actions { white-space: nowrap; }
@@ -96,9 +99,12 @@ while ($row = $res->fetch_assoc()) {
         <nav>
             <a href="create_agent.php">➕ Create Agent</a>
             <a href="agents.php" class="active">👥 Agent List</a>
+            <a href="create_task.php">🧩 Create Task</a>
+            <a href="process.php">🗂 Task</a>
             <a href="departments.php">🏢 Department</a>
-            <a href="playground.php">🧪 Playground</a>
-            <a href="tasks.php">📋 Task Logs</a>
+            <a href="activity.php">📈 Activity</a>
+            <a href="schedule.php">⏰ Scheduled</a>
+            <a href="history.php">🗂️ History</a>
             <?php if ($isAdmin): ?><a href="users.php">🔑 Users</a><a href="golden_rules.php">⭐ Golden Rules</a><?php endif; ?>
         </nav>
         <div class="spacer"></div>
@@ -131,7 +137,16 @@ while ($row = $res->fetch_assoc()) {
                         <tbody>
                         <?php foreach ($agents as $a): ?>
                             <tr onclick="location.href='agent_view.php?id=<?= (int) $a['id'] ?>'">
-                                <td class="name"><?= htmlspecialchars($a['name']) ?></td>
+                                <td class="name">
+                                    <span class="mini-cell">
+                                        <?php if (!empty($a['avatar'])): ?>
+                                            <img class="mini-av" src="<?= htmlspecialchars($a['avatar']) ?>" alt="">
+                                        <?php else: ?>
+                                            <span class="mini-av letter"><?= strtoupper(substr($a['name'], 0, 1)) ?></span>
+                                        <?php endif; ?>
+                                        <?= htmlspecialchars($a['name']) ?>
+                                    </span>
+                                </td>
                                 <td><?= htmlspecialchars($a['department']) ?></td>
                                 <td><?= htmlspecialchars($a['position']) ?></td>
                                 <td>
@@ -166,5 +181,6 @@ while ($row = $res->fetch_assoc()) {
     });
 </script>
 <?php include __DIR__ . '/chat_widget.php'; ?>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>

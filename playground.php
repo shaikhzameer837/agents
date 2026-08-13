@@ -103,9 +103,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $selectedId > 0 && $task !== '' && 
         <nav>
             <a href="create_agent.php">➕ Create Agent</a>
             <a href="agents.php">👥 Agent List</a>
+            <a href="create_task.php">🧩 Create Task</a>
             <a href="departments.php">🏢 Department</a>
-            <a href="playground.php" class="active">🧪 Playground</a>
-            <a href="tasks.php">📋 Task Logs</a>
+            <a href="activity.php">📈 Activity</a>
             <?php if ($isAdmin): ?><a href="users.php">🔑 Users</a><a href="golden_rules.php">⭐ Golden Rules</a><?php endif; ?>
         </nav>
         <div class="spacer"></div>
@@ -175,5 +175,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $selectedId > 0 && $task !== '' && 
     });
 </script>
 <?php include __DIR__ . '/chat_widget.php'; ?>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>

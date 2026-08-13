@@ -111,5 +111,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         <button type="submit">Sign in</button>
     </form>
+<?php include __DIR__ . '/theme.php'; ?>
 </body>
 </html>
